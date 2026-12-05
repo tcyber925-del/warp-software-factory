@@ -10,6 +10,7 @@ import {
   listScorerResults,
   listScorers,
   updateScorer,
+  type ScorerJudgeConfig,
 } from '../../core/scorers';
 import type { Db } from '../../db/client';
 import { AppError } from '../../shared/errors';
@@ -43,8 +44,8 @@ const ResultsQuery = z.object({
   offset: z.coerce.number().int().min(0).optional(),
 });
 
-export function createScorerRoutes(deps: { db: Db }) {
-  const { db } = deps;
+export function createScorerRoutes(deps: { db: Db; config: ScorerJudgeConfig }) {
+  const { db, config } = deps;
 
   return async function scorerRoutes(app: FastifyInstance): Promise<void> {
     const scorerOr404 = (factoryId: string, uid: string) => {
@@ -151,7 +152,7 @@ export function createScorerRoutes(deps: { db: Db }) {
           throw new AppError('resource_not_found', 'Run not found', 404);
         }
         return {
-          result: dispatchScorer(db, scorer.id, run.id, request.auth?.id ?? null),
+          result: await dispatchScorer(db, scorer.id, run.id, request.auth?.id ?? null, config),
         };
       },
     );
@@ -168,7 +169,7 @@ export function createScorerRoutes(deps: { db: Db }) {
           throw new AppError('resource_not_found', 'Run not found', 404);
         }
         return {
-          result: dispatchScorer(db, scorer.id, run.id, request.auth?.id ?? null),
+          result: await dispatchScorer(db, scorer.id, run.id, request.auth?.id ?? null, config),
         };
       },
     );

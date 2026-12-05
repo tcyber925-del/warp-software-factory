@@ -13,6 +13,7 @@ import {
   findScorerByUid,
   listScorerResultsForRun,
   listScorers,
+  type ScorerJudgeConfig,
 } from '../../../core/scorers';
 import type { Db } from '../../../db/client';
 import { factories } from '../../../db/schema';
@@ -134,8 +135,8 @@ function byCostDesc(a: PrCostRow, b: PrCostRow): number {
   );
 }
 
-export function createV1MeasurementRoutes(deps: { db: Db }) {
-  const { db } = deps;
+export function createV1MeasurementRoutes(deps: { db: Db; config: ScorerJudgeConfig }) {
+  const { db, config } = deps;
 
   return async function v1MeasurementRoutes(app: FastifyInstance): Promise<void> {
     app.get<{ Params: { uid: string } }>(
@@ -265,7 +266,7 @@ export function createV1MeasurementRoutes(deps: { db: Db }) {
           throw new AppError('resource_not_found', 'Run not found', 404);
         }
         return {
-          result: dispatchScorer(db, scorer.id, run.id, request.auth?.id ?? null),
+          result: await dispatchScorer(db, scorer.id, run.id, request.auth?.id ?? null, config),
         };
       },
     );

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { and, count, desc, eq } from 'drizzle-orm';
+import type { Config } from '../shared/config';
 import type { Db } from '../db/client';
 import {
   agents,
@@ -10,6 +11,7 @@ import {
   scorers,
 } from '../db/schema';
 import type {
+  ArtifactDto,
   RunDto,
   ScorerDto,
   ScorerLabelDto,
@@ -21,9 +23,56 @@ import { listArtifactsForRun } from './artifacts';
 import { writeAudit } from './audit';
 import { newId, uuid } from './ids';
 import { parseJson } from './json';
+import { judgeLive, type LiveJudgeConfig } from './live/judge';
+import { redact } from './live/http';
 import { isBenchmarkRun, median } from './metrics';
 import { getRun, isTerminalRunStatus } from './runs';
 import { judge, type ScorerVerdict } from './scorer-judge';
+
+/**
+ * The config the scorer judge reads. `Config` satisfies it structurally, so a
+ * caller passes the config it already holds. The default keeps every existing
+ * caller on the deterministic path without reaching into `process.env`.
+ */
+export type ScorerJudgeConfig = LiveJudgeConfig &
+  Pick<
+    Config,
+    | 'anthropicApiKey'
+    | 'githubToken'
+    | 'slackBotToken'
+    | 'sessionSecret'
+    | 'secretKey'
+  >;
+
+const DETERMINISTIC_ONLY: ScorerJudgeConfig = { liveMode: false };
+
+function scorerUsesLiveJudge(scorer: ScorerDto, config: ScorerJudgeConfig): boolean {
+  return config.liveMode && typeof scorer.model === 'string' && scorer.model.trim() !== '';
+}
+
+function judgeSecrets(config: ScorerJudgeConfig): Array<string | undefined> {
+  return [
+    config.openaiApiKey,
+    config.anthropicApiKey,
+    config.githubToken,
+    config.slackBotToken,
+    config.sessionSecret,
+    config.secretKey,
+  ];
+}
+
+/** A provider error body may echo a key, so every logged reason is redacted. */
+function scoringFailure(
+  error: unknown,
+  secrets: Array<string | undefined | null>,
+): Error {
+  const message = redact(error instanceof Error ? error.message : String(error), secrets);
+  const safe = new Error(message);
+  if (error instanceof Error && error.stack) {
+    safe.stack = redact(error.stack, secrets);
+  }
+  return safe;
+}
 
 type ScorerRow = typeof scorers.$inferSelect;
 type ScorerResultRow = typeof scorerResults.$inferSelect;
@@ -398,7 +447,11 @@ function upsertResult(
  * operation is recorded once. Benchmark trials return early so only the
  * benchmark's selected scorers can grade them.
  */
-export function maybeSample(db: Db, run: RunDto): ScorerResultDto[] {
+export async function maybeSample(
+  db: Db,
+  run: RunDto,
+  config: ScorerJudgeConfig = DETERMINISTIC_ONLY,
+): Promise<ScorerResultDto[]> {
   if (!isTerminalRunStatus(run.status)) return [];
   if (isBenchmarkRun(run)) return [];
 
@@ -408,9 +461,13 @@ export function maybeSample(db: Db, run: RunDto): ScorerResultDto[] {
   const agentName = agentNameForRun(db, run);
   const artifacts = listArtifactsForRun(db, run.id);
   const createdAt = new Date().toISOString();
-  const results: ScorerResultDto[] = [];
-  const insertedIds: string[] = [];
-  db.transaction((tx) => {
+  // First transaction: decide what to score and collect everything the judge
+  // needs. No provider call may happen while this is open (design D7).
+  const { slots, pending } = db.transaction((tx) => {
+    // Slots keep the result order identical to the scorer-row order even though
+    // the verdicts are computed between the two transactions.
+    const slots: Array<ScorerResultDto | null> = [];
+    const pending: Array<{ index: number; scorer: ScorerDto }> = [];
     for (const row of rows) {
       let scorerUid = row.uid;
       try {
@@ -428,20 +485,69 @@ export function maybeSample(db: Db, run: RunDto): ScorerResultDto[] {
         // projection audit row is written.
         const existing = resultForPair(tx, scorer.id, run.id);
         if (existing) {
-          results.push(toResultDto(existing));
+          slots.push(toResultDto(existing));
           continue;
         }
-        const verdict = judge(scorer, run, artifacts);
-        assertScorerVerdict(scorer, verdict);
-        const inserted = upsertResult(tx, scorer, run, verdict, createdAt);
-        results.push(inserted);
+        slots.push(null);
+        pending.push({ index: slots.length - 1, scorer });
+      } catch (error) {
+        // One malformed scorer must not stop the others.
+        console.error(`[scorers] automatic sampling failed for ${scorerUid}:`, error);
+      }
+    }
+    return { slots, pending };
+  });
+
+  const verdicts: Array<{ index: number; scorer: ScorerDto; verdict: ScorerVerdict }> = [];
+  for (const item of pending) {
+    try {
+      // Only the live branch suspends; with live mode off the whole sampling
+      // pass stays synchronous and demo ordering is unchanged.
+      const verdict = scorerUsesLiveJudge(item.scorer, config)
+        ? await judgeLive({
+            scorer: item.scorer,
+            run,
+            artifacts,
+            secrets: judgeSecrets(config),
+            config,
+          })
+        : judge(item.scorer, run, artifacts);
+      assertScorerVerdict(item.scorer, verdict);
+      verdicts.push({ index: item.index, scorer: item.scorer, verdict });
+    } catch (error) {
+      // A bad judge must not destroy a completed run: no result row, and the
+      // redacted reason goes to the same log the deterministic failure uses.
+      console.error(
+        `[scorers] automatic sampling failed for ${item.scorer.uid}:`,
+        scorerUsesLiveJudge(item.scorer, config)
+          ? scoringFailure(error, judgeSecrets(config))
+          : error,
+      );
+    }
+  }
+
+  if (verdicts.length === 0) {
+    return slots.filter((slot): slot is ScorerResultDto => slot !== null);
+  }
+
+  // Second short transaction: persist the verdicts now that every provider call
+  // has finished.
+  const insertedIds: string[] = [];
+  db.transaction((tx) => {
+    for (const item of verdicts) {
+      try {
+        const existing = resultForPair(tx, item.scorer.id, run.id);
+        if (existing) {
+          slots[item.index] = toResultDto(existing);
+          continue;
+        }
+        const inserted = upsertResult(tx, item.scorer, run, item.verdict, createdAt);
+        slots[item.index] = inserted;
         insertedIds.push(inserted.scorerId);
       } catch (error) {
         // One malformed scorer must not stop the others, and sampling must never
-        // leave a partial projection: a throw outside this catch would roll the
-        // transaction back, while the run itself is already committed and stays
-        // succeeded.
-        console.error(`[scorers] automatic sampling failed for ${scorerUid}:`, error);
+        // leave a partial projection.
+        console.error(`[scorers] automatic sampling failed for ${item.scorer.uid}:`, error);
       }
     }
     if (insertedIds.length > 0) {
@@ -459,7 +565,7 @@ export function maybeSample(db: Db, run: RunDto): ScorerResultDto[] {
       });
     }
   });
-  return results;
+  return slots.filter((slot): slot is ScorerResultDto => slot !== null);
 }
 
 function assertBenchmarkDispatchAllowed(db: Db, scorer: ScorerDto, run: RunDto): void {
@@ -487,12 +593,13 @@ function assertBenchmarkDispatchAllowed(db: Db, scorer: ScorerDto, run: RunDto):
   }
 }
 
-/**
- * On-demand dispatch. It uses the same judge and storage as sampling and
- * replaces the prior row for the same `(scorer, run)` pair; unlike sampling it
- * is user-initiated, so it always writes its own audit row.
- */
-export function dispatchScorer(db: Db, scorerId: string, runId: string, actorUserId: string | null = null): ScorerResultDto {
+interface PreparedDispatch {
+  scorer: ScorerDto;
+  run: RunDto;
+  artifacts: ArtifactDto[];
+}
+
+function prepareDispatch(db: Db, scorerId: string, runId: string): PreparedDispatch {
   const scorer = getScorerById(db, scorerId);
   if (!scorer) throw new AppError('resource_not_found', 'Scorer not found', 404);
   const run = db.select().from(runsTable).where(eq(runsTable.id, runId)).get();
@@ -506,24 +613,81 @@ export function dispatchScorer(db: Db, scorerId: string, runId: string, actorUse
     throw new AppError('conflict', 'Only a terminal run can be scored', 409);
   }
   assertBenchmarkDispatchAllowed(db, scorer, runDto);
+  return { scorer, run: runDto, artifacts: listArtifactsForRun(db, runDto.id) };
+}
 
-  const artifacts = listArtifactsForRun(db, runDto.id);
-  const verdict = judge(scorer, runDto, artifacts);
-  assertScorerVerdict(scorer, verdict);
+function deterministicVerdict(prepared: PreparedDispatch): ScorerVerdict {
+  const verdict = judge(prepared.scorer, prepared.run, prepared.artifacts);
+  assertScorerVerdict(prepared.scorer, verdict);
+  return verdict;
+}
 
+function writeDispatchResult(
+  db: Db,
+  prepared: PreparedDispatch,
+  verdict: ScorerVerdict,
+  actorUserId: string | null,
+): ScorerResultDto {
   const createdAt = new Date().toISOString();
   let result: ScorerResultDto | null = null;
   db.transaction((tx) => {
-    result = upsertResult(tx, scorer, runDto, verdict, createdAt);
+    result = upsertResult(tx, prepared.scorer, prepared.run, verdict, createdAt);
     writeAudit(tx, {
       actorUserId,
       action: 'scorer.dispatched',
       subjectType: 'scorer_result',
       subjectId: result.id,
-      detail: { scorerId, runId: runDto.id, runUid: runDto.uid, classification: verdict.classification },
+      detail: {
+        scorerId: prepared.scorer.id,
+        runId: prepared.run.id,
+        runUid: prepared.run.uid,
+        classification: verdict.classification,
+      },
     });
   });
   return result!;
+}
+
+/**
+ * On-demand dispatch. It uses the same judge and storage as sampling and
+ * replaces the prior row for the same `(scorer, run)` pair; unlike sampling it
+ * is user-initiated, so it always writes its own audit row.
+ */
+export async function dispatchScorer(
+  db: Db,
+  scorerId: string,
+  runId: string,
+  actorUserId: string | null = null,
+  config: ScorerJudgeConfig = DETERMINISTIC_ONLY,
+): Promise<ScorerResultDto> {
+  const prepared = prepareDispatch(db, scorerId, runId);
+  if (!scorerUsesLiveJudge(prepared.scorer, config)) {
+    return writeDispatchResult(db, prepared, deterministicVerdict(prepared), actorUserId);
+  }
+  const verdict = await judgeLive({
+    scorer: prepared.scorer,
+    run: prepared.run,
+    artifacts: prepared.artifacts,
+    secrets: judgeSecrets(config),
+    config,
+  });
+  assertScorerVerdict(prepared.scorer, verdict);
+  return writeDispatchResult(db, prepared, verdict, actorUserId);
+}
+
+/**
+ * The deterministic half of `dispatchScorer`, exposed so the benchmark trial
+ * handler can score synchronously while live mode is off. It is byte-for-byte
+ * the pre-live path: no provider call and no config.
+ */
+export function dispatchScorerDeterministic(
+  db: Db,
+  scorerId: string,
+  runId: string,
+  actorUserId: string | null = null,
+): ScorerResultDto {
+  const prepared = prepareDispatch(db, scorerId, runId);
+  return writeDispatchResult(db, prepared, deterministicVerdict(prepared), actorUserId);
 }
 
 export interface ListScorerResultsOptions {

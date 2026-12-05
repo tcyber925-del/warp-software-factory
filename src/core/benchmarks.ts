@@ -16,7 +16,11 @@ import { isHarnessAvailable } from './harness/registry';
 import { newId, uuid } from './ids';
 import { parseJson } from './json';
 import { enqueueRun, requestRunCancel } from './runs';
-import { dispatchScorer } from './scorers';
+import {
+  dispatchScorer,
+  dispatchScorerDeterministic,
+  type ScorerJudgeConfig,
+} from './scorers';
 import { createWorkItem, transitionWorkItem, type EventPublisher } from './work-items';
 
 /**
@@ -954,7 +958,12 @@ function recordCancelledTrialCost(db: Db, trial: BenchmarkTrialRow, run: RunDto)
  * scorers, records the outcome, and starts the next trial. Idempotent: a trial
  * that is no longer RUNNING is ignored, so re-observing a run cannot double-score.
  */
-export function handleTrialRunFinished(db: Db, events: EventPublisher, run: RunDto): void {
+export async function handleTrialRunFinished(
+  db: Db,
+  events: EventPublisher,
+  run: RunDto,
+  config: ScorerJudgeConfig = { liveMode: false },
+): Promise<void> {
   const trialId = run.metadata.trialId;
   if (typeof trialId !== 'string' || trialId.length === 0) return;
   const trial = db.select().from(benchmarkTrials).where(eq(benchmarkTrials.id, trialId)).get();
@@ -998,7 +1007,14 @@ export function handleTrialRunFinished(db: Db, events: EventPublisher, run: RunD
   if (succeeded) {
     for (const scorerId of parseJson<string[]>(benchmarkRun.scorerIds, [])) {
       try {
-        scores.push(dispatchScorer(db, scorerId, run.id, null).score);
+        // Live mode suspends here; with it off the deterministic path runs to
+        // completion synchronously, so the trial write below is still visible
+        // to a caller that only awaited `finishRun`.
+        scores.push(
+          config.liveMode
+            ? (await dispatchScorer(db, scorerId, run.id, null, config)).score
+            : dispatchScorerDeterministic(db, scorerId, run.id, null).score,
+        );
       } catch (error) {
         // One malformed scorer must not stop the trial from being recorded.
         console.error(`[benchmarks] scoring trial ${trial.id} with ${scorerId} failed:`, error);

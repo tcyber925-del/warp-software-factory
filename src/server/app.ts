@@ -117,7 +117,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   await app.register(
     createV1AgentRoutes({ db: deps.db, events, config: deps.config }),
   );
-  await app.register(createV1MeasurementRoutes({ db: deps.db }));
+  await app.register(createV1MeasurementRoutes({ db: deps.db, config: deps.config }));
   await app.register(createV1InboxRoutes({ db: deps.db, events }));
   await app.register(createV1ScheduleRoutes({ db: deps.db }));
   await app.register(
@@ -129,7 +129,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   await app.register(createWorkItemRoutes({ db: deps.db, events, config: deps.config }));
   await app.register(createRunRoutes({ db: deps.db, events }));
   await app.register(createMetricsRoutes({ db: deps.db }));
-  await app.register(createScorerRoutes({ db: deps.db }));
+  await app.register(createScorerRoutes({ db: deps.db, config: deps.config }));
   await app.register(createBenchmarkRoutes({ db: deps.db, events }));
   await app.register(
     createSelfImprovementRoutes({ db: deps.db, dataDir: deps.config.dataDir }),
@@ -174,13 +174,17 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   // runs only after the terminal run is durable, and `onRunFinished` swallows a
   // listener exception so a judge problem can never fail a completed run.
   const detachScorerSampling = onRunFinished((run) => {
-    maybeSample(deps.db, run);
+    void maybeSample(deps.db, run, deps.config).catch((error: unknown) => {
+      console.error('[scorers] automatic sampling failed:', error);
+    });
   });
   // A finished benchmark trial scores its run with the benchmark's own scorers
   // and starts the next trial. Like the other listeners it is post-commit, so a
   // benchmark problem can never fail a completed run.
   const detachBenchmarkTrials = onRunFinished((run) => {
-    handleTrialRunFinished(deps.db, events, run);
+    void handleTrialRunFinished(deps.db, events, run, deps.config).catch((error: unknown) => {
+      console.error('[benchmarks] trial scoring failed:', error);
+    });
   });
   // Self-improvement runs after sampling and benchmark scoring so every new
   // failing result is visible in the same post-commit pass. `generateProposals`

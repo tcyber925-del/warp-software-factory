@@ -41,6 +41,18 @@ function contentOf(artifact: ArtifactDto): string {
   return artifact.content ?? '';
 }
 
+/**
+ * Materialises the evidence both judges read. The deterministic judge has
+ * always hydrated a disk-backed artifact on demand; the live judge needs the
+ * same text, so the hydration is exported rather than duplicated.
+ */
+export function hydrateArtifacts(artifacts: readonly ArtifactDto[]): ArtifactDto[] {
+  return artifacts.map((artifact) => ({
+    ...artifact,
+    content: hydratedContent(artifact),
+  }));
+}
+
 function artifactsOf(artifacts: readonly ArtifactDto[], kind: ArtifactDto['kind']): ArtifactDto[] {
   return artifacts.filter((artifact) => artifact.kind === kind);
 }
@@ -143,10 +155,7 @@ export function judge(
 ): ScorerVerdict {
   const findings: string[] = [];
   let raw = 0;
-  const hydrated = artifacts.map((artifact) => ({
-    ...artifact,
-    content: hydratedContent(artifact),
-  }));
+  const hydrated = hydrateArtifacts(artifacts);
 
   const testArtifacts = artifactsOf(hydrated, 'TEST_OUTPUT');
   if (testArtifacts.length > 0) {

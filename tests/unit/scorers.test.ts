@@ -203,25 +203,25 @@ describe('deterministic sampling', () => {
 });
 
 describe('maybeSample', () => {
-  it('creates one result for a terminal run whose agent is selected', () => {
+  it('creates one result for a terminal run whose agent is selected', async () => {
     const { sqlite, db, addRun } = fixture();
     const scorer = makeScorer(db);
     const runId = addRun({ id: 'run_1' });
 
-    const results = maybeSample(db, getRun(db, runId)!);
+    const results = await maybeSample(db, getRun(db, runId)!);
     expect(results).toHaveLength(1);
     expect(results[0]?.classification).toBe('poor');
     expect(listScorerResults(db, scorer.id).total).toBe(1);
     sqlite.close();
   });
 
-  it('reuses the persisted result and writes no second audit when called again', () => {
+  it('reuses the persisted result and writes no second audit when called again', async () => {
     const { sqlite, db, addRun } = fixture();
     const scorer = makeScorer(db);
     const runId = addRun({ id: 'run_1' });
 
-    const first = maybeSample(db, getRun(db, runId)!);
-    const second = maybeSample(db, getRun(db, runId)!);
+    const first = await maybeSample(db, getRun(db, runId)!);
+    const second = await maybeSample(db, getRun(db, runId)!);
     expect(first).toHaveLength(1);
     expect(second).toHaveLength(1);
     expect(second[0]?.id).toBe(first[0]?.id);
@@ -235,24 +235,24 @@ describe('maybeSample', () => {
     sqlite.close();
   });
 
-  it('does nothing for an in-progress run', () => {
+  it('does nothing for an in-progress run', async () => {
     const { sqlite, db, addRun } = fixture();
     const scorer = makeScorer(db);
     const runId = addRun({ id: 'run_1', status: 'INPROGRESS' });
 
-    expect(maybeSample(db, getRun(db, runId)!)).toEqual([]);
+    expect(await maybeSample(db, getRun(db, runId)!)).toEqual([]);
     expect(listScorerResults(db, scorer.id).total).toBe(0);
     sqlite.close();
   });
 
-  it('adds a scorer created after the first sampling pass', () => {
+  it('adds a scorer created after the first sampling pass', async () => {
     const { sqlite, db, addRun } = fixture();
     makeScorer(db, { name: 'First' });
     const runId = addRun({ id: 'run_1' });
 
-    expect(maybeSample(db, getRun(db, runId)!)).toHaveLength(1);
+    expect(await maybeSample(db, getRun(db, runId)!)).toHaveLength(1);
     const secondScorer = makeScorer(db, { name: 'Second' });
-    const secondPass = maybeSample(db, getRun(db, runId)!);
+    const secondPass = await maybeSample(db, getRun(db, runId)!);
     expect(secondPass).toHaveLength(2);
     expect(new Set(secondPass.map((result) => result.id)).size).toBe(2);
     const audits = db.select().from(auditLog).where(eq(auditLog.action, 'scorer.results_sampled')).all();
@@ -261,35 +261,35 @@ describe('maybeSample', () => {
     sqlite.close();
   });
 
-  it('skips a disabled scorer and a scorer whose agent list excludes the run agent', () => {
+  it('skips a disabled scorer and a scorer whose agent list excludes the run agent', async () => {
     const { sqlite, db, addRun } = fixture();
     const disabled = makeScorer(db, { enabled: false });
     const otherAgent = makeScorer(db, { agentNames: ['reviewer'] });
     const runId = addRun({ id: 'run_1' });
 
-    expect(maybeSample(db, getRun(db, runId)!)).toEqual([]);
+    expect(await maybeSample(db, getRun(db, runId)!)).toEqual([]);
     expect(listScorerResults(db, disabled.id).total).toBe(0);
     expect(listScorerResults(db, otherAgent.id).total).toBe(0);
     sqlite.close();
   });
 
-  it('bypasses a benchmark trial run', () => {
+  it('bypasses a benchmark trial run', async () => {
     const { sqlite, db, addRun } = fixture();
     const scorer = makeScorer(db);
     const runId = addRun({ id: 'run_1', metadata: JSON.stringify({ benchmarkRunId: 'bmr_1' }) });
 
-    expect(maybeSample(db, getRun(db, runId)!)).toEqual([]);
+    expect(await maybeSample(db, getRun(db, runId)!)).toEqual([]);
     expect(listScorerResults(db, scorer.id).total).toBe(0);
     sqlite.close();
   });
 
-  it('records the sampling projection once for every selected scorer', () => {
+  it('records the sampling projection once for every selected scorer', async () => {
     const { sqlite, db, addRun } = fixture();
     makeScorer(db, { name: 'First' });
     makeScorer(db, { name: 'Second' });
     const runId = addRun({ id: 'run_1' });
 
-    const results = maybeSample(db, getRun(db, runId)!);
+    const results = await maybeSample(db, getRun(db, runId)!);
     expect(results).toHaveLength(2);
     const audits = db.select().from(auditLog).where(eq(auditLog.action, 'scorer.results_sampled')).all();
     expect(audits).toHaveLength(1);
@@ -300,7 +300,7 @@ describe('maybeSample', () => {
     sqlite.close();
   });
 
-  it('keeps other results when one scorer row is malformed', () => {
+  it('keeps other results when one scorer row is malformed', async () => {
     const { sqlite, db, addRun } = fixture();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const good = makeScorer(db);
@@ -312,7 +312,7 @@ describe('maybeSample', () => {
       .run('sc_bad', randomUUID(), 'fac_1', 'Broken', 'not-json', 0.5, 100, '["implementer"]');
     const runId = addRun({ id: 'run_1' });
 
-    const results = maybeSample(db, getRun(db, runId)!);
+    const results = await maybeSample(db, getRun(db, runId)!);
     expect(results).toHaveLength(1);
     expect(listScorerResults(db, good.id).total).toBe(1);
     expect(listScorerResults(db, 'sc_bad').total).toBe(0);
@@ -320,7 +320,7 @@ describe('maybeSample', () => {
     sqlite.close();
   });
 
-  it('keeps sampling when another row has malformed agent_names', () => {
+  it('keeps sampling when another row has malformed agent_names', async () => {
     const { sqlite, db, addRun } = fixture();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const good = makeScorer(db);
@@ -341,7 +341,7 @@ describe('maybeSample', () => {
       );
     const runId = addRun({ id: 'run_1' });
 
-    const results = maybeSample(db, getRun(db, runId)!);
+    const results = await maybeSample(db, getRun(db, runId)!);
     expect(results).toHaveLength(1);
     expect(listScorerResults(db, good.id).total).toBe(1);
     sqlite.close();
@@ -349,18 +349,18 @@ describe('maybeSample', () => {
 });
 
 describe('dispatchScorer', () => {
-  it('replaces the prior sampled result for the same scorer and run', () => {
+  it('replaces the prior sampled result for the same scorer and run', async () => {
     const { sqlite, db, addRun, addArtifact } = fixture();
     const scorer = makeScorer(db);
     const runId = addRun({ id: 'run_1' });
 
-    const sampled = maybeSample(db, getRun(db, runId)!)[0];
+    const sampled = (await maybeSample(db, getRun(db, runId)!))[0];
     expect(sampled?.score).toBe(0);
 
     addArtifact(runId, 'TEST_OUTPUT', 'test-output.txt', '$ npm test\nAll tests passed');
     addArtifact(runId, 'DIFF', 'change.diff', 'diff --git a/src/a.ts b/src/a.ts\n+++ b/src/a.ts');
 
-    const dispatched = dispatchScorer(db, scorer.id, runId, 'usr_1');
+    const dispatched = await dispatchScorer(db, scorer.id, runId, 'usr_1');
     expect(dispatched.score).toBeGreaterThan(sampled?.score ?? 0);
     const { results, total } = listScorerResults(db, scorer.id);
     expect(total).toBe(1);
@@ -368,36 +368,36 @@ describe('dispatchScorer', () => {
     sqlite.close();
   });
 
-  it('refuses to score a non-terminal run', () => {
+  it('refuses to score a non-terminal run', async () => {
     const { sqlite, db, addRun } = fixture();
     const scorer = makeScorer(db);
     const runId = addRun({ id: 'run_1', status: 'INPROGRESS' });
 
-    expect(() => dispatchScorer(db, scorer.id, runId)).toThrow(
+    await expect(dispatchScorer(db, scorer.id, runId)).rejects.toThrow(
       expect.objectContaining({ statusCode: 409 }),
     );
     sqlite.close();
   });
 
-  it('writes an audit row for a user-initiated dispatch', () => {
+  it('writes an audit row for a user-initiated dispatch', async () => {
     const { sqlite, db, addRun } = fixture();
     const scorer = makeScorer(db);
     const runId = addRun({ id: 'run_1' });
 
-    dispatchScorer(db, scorer.id, runId, 'usr_1');
+    await dispatchScorer(db, scorer.id, runId, 'usr_1');
     const audits = db.select().from(auditLog).where(eq(auditLog.action, 'scorer.dispatched')).all();
     expect(audits).toHaveLength(1);
     expect(audits[0]?.actorUserId).toBe('usr_1');
     sqlite.close();
   });
 
-  it('returns the persisted result id on repeated dispatch and audits that id', () => {
+  it('returns the persisted result id on repeated dispatch and audits that id', async () => {
     const { sqlite, db, addRun } = fixture();
     const scorer = makeScorer(db);
     const runId = addRun({ id: 'run_1' });
 
-    const first = dispatchScorer(db, scorer.id, runId, 'usr_1');
-    const second = dispatchScorer(db, scorer.id, runId, 'usr_1');
+    const first = await dispatchScorer(db, scorer.id, runId, 'usr_1');
+    const second = await dispatchScorer(db, scorer.id, runId, 'usr_1');
     expect(second.id).toBe(first.id);
 
     const { results, total } = listScorerResults(db, scorer.id);
@@ -411,12 +411,12 @@ describe('dispatchScorer', () => {
     sqlite.close();
   });
 
-  it('does not touch the run row', () => {
+  it('does not touch the run row', async () => {
     const { sqlite, db, addRun } = fixture();
     const scorer = makeScorer(db);
     const runId = addRun({ id: 'run_1' });
 
-    dispatchScorer(db, scorer.id, runId);
+    await dispatchScorer(db, scorer.id, runId);
     expect(getRun(db, runId)?.status).toBe('SUCCEEDED');
     sqlite.close();
   });
@@ -436,40 +436,42 @@ describe('benchmark dispatch guard', () => {
       .run('bmtl_1', 'bmr_1', 'bmt_1', runId);
   }
 
-  it('allows a benchmark-selected scorer and rejects an unselected one', () => {
+  it('allows a benchmark-selected scorer and rejects an unselected one', async () => {
     const { sqlite, db, addRun } = fixture();
     const selected = makeScorer(db, { name: 'Selected' });
     const other = makeScorer(db, { name: 'Not selected' });
     const runId = addRun({ id: 'run_1', metadata: JSON.stringify({ benchmarkRunId: 'bmr_1' }) });
     benchmarkRun(sqlite, selected, runId);
 
-    expect(dispatchScorer(db, selected.id, runId).scorerId).toBe(selected.id);
-    expect(() => dispatchScorer(db, other.id, runId)).toThrow(
+    expect((await dispatchScorer(db, selected.id, runId)).scorerId).toBe(selected.id);
+    await expect(dispatchScorer(db, other.id, runId)).rejects.toThrow(
       expect.objectContaining({ statusCode: 409, code: 'conflict' }),
     );
     sqlite.close();
   });
 
-  it('rejects a benchmark-marked run with no linked trial', () => {
+  it('rejects a benchmark-marked run with no linked trial', async () => {
     const { sqlite, db, addRun } = fixture();
     const scorer = makeScorer(db);
     const runId = addRun({ id: 'run_1', metadata: JSON.stringify({ benchmarkRunId: 'bmr_missing' }) });
 
-    expect(() => dispatchScorer(db, scorer.id, runId)).toThrow(/not linked to a benchmark run/);
+    await expect(dispatchScorer(db, scorer.id, runId)).rejects.toThrow(
+      /not linked to a benchmark run/,
+    );
     sqlite.close();
   });
 });
 
 describe('computeScorerMetrics', () => {
-  it('aggregates classifications and excludes benchmark trial runs', () => {
+  it('aggregates classifications and excludes benchmark trial runs', async () => {
     const { sqlite, db, addRun } = fixture();
     const scorer = makeScorer(db);
     addRun({ id: 'run_1' });
     addRun({ id: 'run_2' });
     addRun({ id: 'run_trial', metadata: JSON.stringify({ benchmarkRunId: 'bmr_1' }) });
 
-    dispatchScorer(db, scorer.id, 'run_1');
-    dispatchScorer(db, scorer.id, 'run_2');
+    await dispatchScorer(db, scorer.id, 'run_1');
+    await dispatchScorer(db, scorer.id, 'run_2');
     sqlite
       .prepare(
         `insert into scorer_results (id,scorer_id,run_id,classification,score,passing,reasoning,created_at)
@@ -483,7 +485,7 @@ describe('computeScorerMetrics', () => {
     sqlite.close();
   });
 
-  it('keeps a label named __proto__ as an own classification key', () => {
+  it('keeps a label named __proto__ as an own classification key', async () => {
     const { sqlite, db, addRun } = fixture();
     const scorer = makeScorer(db, {
       labels: [
@@ -494,7 +496,7 @@ describe('computeScorerMetrics', () => {
     });
     const runId = addRun({ id: 'run_1' });
 
-    dispatchScorer(db, scorer.id, runId);
+    await dispatchScorer(db, scorer.id, runId);
     const metrics = computeScorerMetrics(db, scorer);
     expect(Object.prototype.hasOwnProperty.call(metrics.classifications, '__proto__')).toBe(true);
     expect(metrics.classifications['__proto__']).toBe(1);
